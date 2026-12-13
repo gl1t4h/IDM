@@ -27,37 +27,68 @@ than a single connection, so big files arrive faster.
 - **Release build settings.** Full link time optimisation, one codegen unit,
   no debug symbols.
 
+## Get the source code
+
+```sh
+git clone https://github.com/gl1t4h/IDM.git
+cd IDM
+```
+
 ## Build from the source code
 
 You need the Rust toolchain. If `cargo` is not installed yet, get it from
 <https://rustup.rs> and open a new terminal.
 
+On Windows you also need the C++ build tools. The rustup installer offers
+them in the same setup. Select **Desktop development with C++**.
+
+Go to the folder that holds `Cargo.toml`, then build:
+
 ```sh
-cd IDM
 cargo build --release
 ```
+
+The first build takes about 10 minutes, because the window libraries are
+built too. Later builds are much faster.
 
 The program is now at:
 
 - Windows: `target\release\idm.exe`
 - Linux and macOS: `target/release/idm`
 
-You can also copy it somewhere on your `PATH`, or run it in place.
+## Run the program
 
-A ready Windows build is already in this folder as `idm.exe`. It was built
-with `cargo build --release` on Windows. You do not need to build it again.
-For Linux or macOS, build it as shown above.
+Run it from the folder that holds `Cargo.toml`.
 
-The window needs a desktop with OpenGL. That is normal on Windows, macOS and
-most Linux desktops.
+Windows:
 
-To build and install in one step:
+```sh
+target\release\idm.exe
+target\release\idm.exe https://example.com/big.iso
+```
+
+Linux and macOS:
+
+```sh
+./target/release/idm
+./target/release/idm https://example.com/big.iso
+```
+
+The first command opens the window. The second starts a download in the
+terminal. This README writes `idm` for the program you built.
+
+To call it from any folder, copy it to a folder on your `PATH`, or build and
+install it in one step:
 
 ```sh
 cargo install --path .
 ```
 
-For development use `cargo run --release -- <URL>`.
+For development use `cargo run --release` for the window and
+`cargo run --release -- <URL>` for the terminal.
+
+The window needs a desktop with OpenGL. That is normal on Windows, macOS and
+most Linux desktops.
 
 ## The window
 
@@ -172,7 +203,7 @@ IDM/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── README.md
-├── idm.exe        ready Windows build
+├── .gitignore
 └── src/
     ├── main.rs      command line options and start up
     ├── gui.rs       the desktop window
