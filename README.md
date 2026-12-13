@@ -11,8 +11,8 @@ than a single connection, so big files arrive faster.
 
 - **Parallel connections.** Each file is cut into byte ranges. Every range has
   its own connection and its own file handle, so writes need no lock.
-- **1 MiB write buffer per connection.** Few system calls, no waiting on disk
-  for each small packet.
+- **Small buffers, few system calls.** 64 KiB for each connection, so 16
+  connections hold 1 MiB together, not 16 MiB.
 - **Space reserved before download.** The file length is set at the start, so
   the disk does not fragment the file while it is written.
 - **HTTP/2 and TLS with rustls.** No OpenSSL needed. `tcp_nodelay` is on, so
@@ -24,6 +24,11 @@ than a single connection, so big files arrive faster.
   connections do not hit the server in one burst.
 - **Smart defaults.** 4 connections per CPU core, at most 16. Parts smaller
   than 256 KiB are never created, because small parts are slower.
+- **Two parts for each connection.** A fast connection takes a new part as soon
+  as one is done, so one slow part does not hold up the end of the file.
+- **Low memory.** The window uses the glow renderer only, so wgpu is not
+  loaded at all. The runtime keeps at most 4 threads with 512 KiB stacks,
+  and every connection has one 64 KiB buffer.
 - **Release build settings.** Full link time optimisation, one codegen unit,
   no debug symbols.
 

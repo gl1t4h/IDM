@@ -70,9 +70,7 @@ struct App {
 
 impl App {
     fn new(_cc: &eframe::CreationContext<'_>) -> anyhow::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let runtime = download::build_runtime()?;
         let client =
             download::build_client(download::default_connections(), Duration::from_secs(20))?;
 
@@ -297,6 +295,8 @@ impl eframe::App for App {
 /// Start the window and wait until the user closes it.
 pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
+        // The glow renderer only, on purpose: wgpu is not in the build at all.
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([640.0, 380.0])
             .with_min_inner_size([520.0, 320.0])

@@ -13,21 +13,28 @@ use reqwest::header::{
 use reqwest::{Client, StatusCode, Url};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::time::MissedTickBehavior;
 
-/// Bytes kept in memory before they go to disk. Big buffer, few system calls.
-const WRITE_BUFFER: usize = 1024 * 1024;
+/// Bytes kept in memory for each connection before they go to disk. Small on
+/// purpose: with 16 connections the whole program holds 1 MiB of buffers, not
+/// 16 MiB, and 64 KiB writes are still few system calls.
+const WRITE_BUFFER: usize = 64 * 1024;
+/// Parts for each connection. With two parts, a fast connection takes a second
+/// part when it is done, so one slow part does not hold up the end of the file.
+const PARTS_PER_CONNECTION: usize = 2;
 /// Do not make parts smaller than this: small parts are slower than one stream.
 const MIN_SEGMENT: u64 = 256 * 1024;
 /// How often saved progress goes to disk.
 const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 /// Seconds to wait for the server to start an answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Stack for each runtime thread. A download task needs much less than this.
+const THREAD_STACK: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub struct Options {
@@ -47,6 +54,26 @@ pub fn default_connections() -> usize {
         .map(|n| n.get())
         .unwrap_or(4);
     (cpus * 4).clamp(4, 16)
+}
+
+/// Threads for the async runtime. The work waits for the network, so a few
+/// threads do the job of many, and each thread costs memory.
+fn io_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+/// The async runtime used by the command line and by the window. Small stacks
+/// and few threads keep the memory use of the program low.
+pub fn build_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(io_threads())
+        .thread_stack_size(THREAD_STACK)
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")
 }
 
 /// The HTTP client used by the command line and by the window.
@@ -106,7 +133,8 @@ pub async fn download(
 ) -> Result<PathBuf> {
     let meta = probe(client, raw_url, opts).await?;
     let path = resolve_path(&dest, &meta);
-    let headers = header_map(opts)?;
+    // One shared header map for every connection: no copy for each worker.
+    let headers = Arc::new(header_map(opts)?);
     let sink = opts.progress.clone();
     let name = file_name(&path);
 
@@ -119,7 +147,7 @@ pub async fn download(
             return Ok(path);
         }
         (Some(total), true) => {
-            download_ranges(client, &meta, total, &path, &headers, opts, &sink, cancel).await?
+            download_ranges(client, &meta, total, &path, headers, opts, &sink, cancel).await?
         }
         _ => download_stream(client, &meta, &path, &headers, opts, &sink, cancel).await?,
     };
@@ -252,7 +280,8 @@ async fn probe(client: &Client, raw_url: &str, opts: &Options) -> Result<Meta> {
 fn plan_segments(total: u64, connections: usize) -> Vec<SegmentState> {
     // Keep parts big enough to be worth a separate connection.
     let max_parts = (total / MIN_SEGMENT).max(1) as usize;
-    let parts = connections.max(1).min(max_parts).max(1);
+    let wanted = connections.max(1).saturating_mul(PARTS_PER_CONNECTION);
+    let parts = wanted.min(max_parts).max(1);
     let chunk = (total / parts as u64).max(1);
 
     let mut segments = Vec::with_capacity(parts);
@@ -300,7 +329,7 @@ async fn download_ranges(
     meta: &Meta,
     total: u64,
     path: &Path,
-    headers: &HeaderMap,
+    headers: Arc<HeaderMap>,
     opts: &Arc<Options>,
     sink: &Arc<dyn Progress>,
     cancel: Arc<AtomicBool>,
@@ -319,7 +348,7 @@ async fn download_ranges(
         good.then_some(state.segments)
     });
 
-    let segments = resumable
+    let segments: Vec<SegmentState> = resumable
         .clone()
         .unwrap_or_else(|| plan_segments(total, opts.connections));
 
@@ -348,12 +377,17 @@ async fn download_ranges(
     let already_done: u64 = segments.iter().map(|s| s.done).sum();
     sink.start(&file_name(path), Some(total), already_done);
 
+    // One shared list of parts and one shared counter of finished parts. A
+    // worker takes the next free part, so the parts are spread over the
+    // connections without a lock and without a copy for each worker.
+    let segments: Arc<Vec<SegmentState>> = Arc::new(segments);
     let counters: Arc<Vec<AtomicU64>> = Arc::new(
         segments
             .iter()
             .map(|s| AtomicU64::new(s.done))
             .collect(),
     );
+    let next = Arc::new(AtomicUsize::new(0));
 
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -387,20 +421,22 @@ async fn download_ranges(
         })
     };
 
-    let mut workers = Vec::with_capacity(segments.len());
-    for (index, segment) in segments.iter().enumerate() {
+    let worker_count = opts.connections.max(1).min(segments.len()).max(1);
+    let mut workers = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
         let client = client.clone();
         let url = meta.url.clone();
         let headers = headers.clone();
         let path = path.to_path_buf();
+        let segments = segments.clone();
+        let next = next.clone();
         let counters = counters.clone();
         let sink = sink.clone();
         let cancel = cancel.clone();
         let retries = opts.retries;
-        let segment = segment.clone();
         workers.push(tokio::spawn(async move {
             segment_worker(
-                client, url, headers, path, segment, index, counters, retries, sink, cancel,
+                client, url, headers, path, segments, next, counters, retries, sink, cancel,
             )
             .await
         }));
@@ -464,125 +500,130 @@ async fn download_ranges(
 async fn segment_worker(
     client: Client,
     url: Url,
-    headers: HeaderMap,
+    headers: Arc<HeaderMap>,
     path: PathBuf,
-    segment: SegmentState,
-    index: usize,
+    segments: Arc<Vec<SegmentState>>,
+    next: Arc<AtomicUsize>,
     counters: Arc<Vec<AtomicU64>>,
     retries: u32,
     sink: Arc<dyn Progress>,
     cancel: Arc<AtomicBool>,
 ) -> Result<()> {
-    let start = segment.start;
-    let end = segment.end;
-    let mut pos = start + segment.done;
-    if pos > end {
-        return Ok(());
-    }
-    let counter = &counters[index];
-
-    // Every worker has its own file handle and its own byte range, so no lock
-    // is needed and all writes can run at the same time.
+    // One file handle and one small buffer for the whole worker. The parts do
+    // not overlap, so no lock is needed and all writes can run at the same time.
     let mut file = OpenOptions::new()
         .write(true)
         .open(&path)
         .await
         .with_context(|| format!("cannot open {}", path.display()))?;
-    file.seek(SeekFrom::Start(pos)).await?;
-
     let mut buffer: Vec<u8> = Vec::with_capacity(WRITE_BUFFER);
-    let mut attempt = 0u32;
 
-    while pos <= end {
-        if cancel.load(Ordering::Relaxed) {
+    // Take the next free part until no part is left.
+    while !cancel.load(Ordering::Relaxed) {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(segment) = segments.get(index) else {
             break;
-        }
-        let range = format!("bytes={}-{}", pos, end);
-        let response = match client
-            .get(url.clone())
-            .headers(headers.clone())
-            .header(RANGE, range)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                attempt += 1;
-                if attempt > retries {
-                    bail!("connection failed {} times: {err}", retries);
-                }
-                backoff(attempt).await;
-                continue;
-            }
         };
-
-        let status = response.status();
-        if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            break;
-        }
-        if !status.is_success() {
-            if status.is_client_error()
-                && status != StatusCode::REQUEST_TIMEOUT
-                && status != StatusCode::TOO_MANY_REQUESTS
-            {
-                bail!("server answered HTTP {}", status.as_u16());
-            }
-            // A busy server tells us how long to wait.
-            let wait = retry_after(&response);
-            attempt += 1;
-            if attempt > retries {
-                bail!("server answered HTTP {} {} times", status.as_u16(), retries);
-            }
-            backoff_for(attempt, wait).await;
+        let end = segment.end;
+        let mut pos = segment.start + segment.done;
+        if pos > end {
             continue;
         }
-        if status == StatusCode::OK && pos > start {
-            bail!("server stopped accepting range requests; try again with --connections 1");
-        }
+        let counter = &counters[index];
+        file.seek(SeekFrom::Start(pos)).await?;
+        let mut attempt = 0u32;
 
-        let before = pos;
-        let mut stream = response.bytes_stream();
-        while let Some(item) = stream.next().await {
+        while pos <= end {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let chunk = match item {
-                Ok(chunk) => chunk,
-                Err(_) => break,
+            let range = format!("bytes={}-{}", pos, end);
+            let response = match client
+                .get(url.clone())
+                .headers(headers.as_ref().clone())
+                .header(RANGE, range)
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(err) => {
+                    attempt += 1;
+                    if attempt > retries {
+                        bail!("connection failed {} times: {err}", retries);
+                    }
+                    backoff(attempt).await;
+                    continue;
+                }
             };
-            if chunk.is_empty() {
+
+            let status = response.status();
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                break;
+            }
+            if !status.is_success() {
+                if status.is_client_error()
+                    && status != StatusCode::REQUEST_TIMEOUT
+                    && status != StatusCode::TOO_MANY_REQUESTS
+                {
+                    bail!("server answered HTTP {}", status.as_u16());
+                }
+                // A busy server tells us how long to wait.
+                let wait = retry_after(&response);
+                attempt += 1;
+                if attempt > retries {
+                    bail!("server answered HTTP {} {} times", status.as_u16(), retries);
+                }
+                backoff_for(attempt, wait).await;
                 continue;
             }
-            let room = (end - pos + 1) as usize;
-            let take = chunk.len().min(room);
-            buffer.extend_from_slice(&chunk[..take]);
-            pos += take as u64;
-            sink.add(take as u64);
+            if status == StatusCode::OK && pos > segment.start {
+                bail!("server stopped accepting range requests; try again with --connections 1");
+            }
 
-            if buffer.len() >= WRITE_BUFFER {
+            let before = pos;
+            let mut stream = response.bytes_stream();
+            while let Some(item) = stream.next().await {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let chunk = match item {
+                    Ok(chunk) => chunk,
+                    Err(_) => break,
+                };
+                if chunk.is_empty() {
+                    continue;
+                }
+                let room = (end - pos + 1) as usize;
+                let take = chunk.len().min(room);
+                buffer.extend_from_slice(&chunk[..take]);
+                pos += take as u64;
+                sink.add(take as u64);
+
+                if buffer.len() >= WRITE_BUFFER {
+                    file.write_all(&buffer).await?;
+                    counter.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+                    buffer.clear();
+                }
+                if pos > end {
+                    break;
+                }
+            }
+
+            if !buffer.is_empty() {
                 file.write_all(&buffer).await?;
                 counter.fetch_add(buffer.len() as u64, Ordering::Relaxed);
                 buffer.clear();
             }
-            if pos > end {
-                break;
-            }
-        }
 
-        if !buffer.is_empty() {
-            file.write_all(&buffer).await?;
-            counter.fetch_add(buffer.len() as u64, Ordering::Relaxed);
-            buffer.clear();
-        }
-
-        if pos == before {
-            attempt += 1;
-            if attempt > retries {
-                bail!("server sent no data {} times", retries);
+            if pos == before {
+                attempt += 1;
+                if attempt > retries {
+                    bail!("server sent no data {} times", retries);
+                }
+                backoff(attempt).await;
+            } else {
+                attempt = 0;
             }
-            backoff(attempt).await;
-        } else {
-            attempt = 0;
         }
     }
 

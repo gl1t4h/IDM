@@ -71,8 +71,7 @@ fn parse_headers(raw: &[String]) -> Result<Vec<(String, String)>> {
     Ok(headers)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
 
     // No URL: open the desktop window. With a URL the command line works as before.
@@ -84,7 +83,17 @@ async fn main() {
         return;
     }
 
-    if let Err(err) = run(cli).await {
+    // The runtime is built only when a download runs, with a few threads and
+    // small stacks. The window does not pay for it.
+    let runtime = match download::build_runtime() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("idm: error: {err:#}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(err) = runtime.block_on(run(cli)) {
         eprintln!("idm: error: {err:#}");
         std::process::exit(1);
     }
