@@ -1,0 +1,185 @@
+# IDM — Internet Download Manager
+
+A fast download manager written in Rust. It has a small desktop window and a
+command line.
+
+It opens many connections to the server at the same time and fetches a
+different part of the file on each one. This fills the network link better
+than a single connection, so big files arrive faster.
+
+## Speed features
+
+- **Parallel connections.** Each file is cut into byte ranges. Every range has
+  its own connection and its own file handle, so writes need no lock.
+- **1 MiB write buffer per connection.** Few system calls, no waiting on disk
+  for each small packet.
+- **Space reserved before download.** The file length is set at the start, so
+  the disk does not fragment the file while it is written.
+- **HTTP/2 and TLS with rustls.** No OpenSSL needed. `tcp_nodelay` is on, so
+  small range requests leave at once.
+- **Warm connection pool.** Range requests that must be retried reuse a
+  connection where the server allows it.
+- **Polite on busy servers.** A `429` or `503` answer is retried after the wait
+  in its `Retry-After` header, with a small random delay per connection, so 16
+  connections do not hit the server in one burst.
+- **Smart defaults.** 4 connections per CPU core, at most 16. Parts smaller
+  than 256 KiB are never created, because small parts are slower.
+- **Release build settings.** Full link time optimisation, one codegen unit,
+  no debug symbols.
+
+## Build from the source code
+
+You need the Rust toolchain. If `cargo` is not installed yet, get it from
+<https://rustup.rs> and open a new terminal.
+
+```sh
+cd IDM
+cargo build --release
+```
+
+The program is now at:
+
+- Windows: `target\release\idm.exe`
+- Linux and macOS: `target/release/idm`
+
+You can also copy it somewhere on your `PATH`, or run it in place.
+
+A ready Windows build is already in this folder as `idm.exe`. It was built
+with `cargo build --release` on Windows. You do not need to build it again.
+For Linux or macOS, build it as shown above.
+
+The window needs a desktop with OpenGL. That is normal on Windows, macOS and
+most Linux desktops.
+
+To build and install in one step:
+
+```sh
+cargo install --path .
+```
+
+For development use `cargo run --release -- <URL>`.
+
+## The window
+
+Run `idm` with no URL:
+
+```sh
+idm
+```
+
+A window opens. Then:
+
+1. Paste the link into the **Link** box.
+2. Click **Choose folder...** and pick where the file must go. The current
+   folder is used if you do not pick one.
+3. Click **Download**.
+
+The window shows the file name, a progress bar, how much is done, the speed
+and the time left. **Stop** ends the download and saves the progress.
+
+The window always uses the default number of connections, the default retries
+and can continue a stopped download. Use the command line when you need other
+options.
+
+## Command line
+
+```sh
+idm <URL> [<URL> ...] [options]
+```
+
+Simple download. The file name comes from the server, or from the URL:
+
+```sh
+idm https://example.com/big.iso
+```
+
+Choose the output file and 16 connections:
+
+```sh
+idm https://example.com/big.iso -o big.iso -c 16
+```
+
+Download several files into a folder:
+
+```sh
+idm https://example.com/a.zip https://example.com/b.zip -o downloads
+```
+
+Send a cookie or any other header. Repeat `-H` for more headers:
+
+```sh
+idm https://example.com/private.zip -H "Cookie: session=abc" -H "Referer: https://example.com"
+```
+
+### Options
+
+| Option | Meaning |
+| --- | --- |
+| `-o, --output <PATH>` | Output file. With more than one URL it is the output folder. |
+| `-c, --connections <N>` | Parallel connections for each file. Default: 4 × CPU cores, at most 16. |
+| `-r, --retries <N>` | Retries for one connection before the download fails. Default: 8. |
+| `--timeout <SECONDS>` | Time to wait for the server to answer. Default: 20. |
+| `-H, --header <"NAME: VALUE">` | Add a request header. Can be given many times. |
+| `--no-resume` | Ignore saved progress and start again. |
+| `-q, --quiet` | No progress bar. |
+| `-h, --help` | Show the help text. |
+| `-V, --version` | Show the version. |
+
+### Stop and continue
+
+Press `Ctrl+C` to stop. Progress goes to a small side file next to the
+download, for example `big.iso.idm.json`. Progress is saved every 2 seconds,
+so a crash loses almost nothing.
+
+Run the same command again to continue:
+
+```sh
+idm https://example.com/big.iso
+```
+
+IDM checks the URL, the file size and the `ETag` of the server. If the file on
+the server changed, it starts again instead of mixing old and new data. The
+side file is removed when the download is complete.
+
+### Servers that cannot resume
+
+Some servers do not support byte ranges. IDM then uses one plain connection
+and shows the speed. A stopped download of this kind starts again from zero.
+
+## What it does
+
+1. Sends a one byte range request (`Range: bytes=0-0`). The answer gives the
+   file size, the real file name and whether ranges work.
+2. Splits the file into equal byte ranges, one per connection.
+3. Each connection writes only its own range into the file, so the pieces
+   arrive in parallel and no lock is shared.
+4. A timer saves the byte count of every range to the `.idm.json` file.
+5. When every range is complete, the state file is deleted.
+
+## Limitations
+
+- Only `http` and `https` URLs.
+- No FTP, no BitTorrent and no video site support.
+- Downloads run one URL after the other. Each URL uses all connections.
+- The server may limit the number of connections. If downloads fail or get
+  slower, lower `--connections`.
+- The window downloads one file at a time.
+
+## Project layout
+
+```
+IDM/
+├── Cargo.toml
+├── Cargo.lock
+├── README.md
+├── idm.exe        ready Windows build
+└── src/
+    ├── main.rs      command line options and start up
+    ├── gui.rs       the desktop window
+    ├── download.rs  probe, range split, worker connections
+    ├── progress.rs  progress for the terminal bar and the window
+    ├── state.rs     saved progress for resume
+    └── util.rs      file name and percent decoding helpers
+```
+
+`target/` and `*.idm.json` are in `.gitignore`.
