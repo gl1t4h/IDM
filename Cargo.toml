@@ -17,7 +17,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "fs", "io-util", "time", "signal", "sync"] }
 # Glow only. The default set also brings wgpu, a second graphics stack that the
 # window never needs, and it costs a lot of memory and build time.
-eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "clipboard", "default_fonts", "wayland", "x11"] }
 rfd = "0.18.0"
 
 # Speed build: link time optimisation, one codegen unit, no debug symbols.

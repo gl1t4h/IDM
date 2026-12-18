@@ -66,6 +66,7 @@ struct App {
     last_sample: Instant,
     last_done: u64,
     speed: f64,
+    link_has_focus: bool,
 }
 
 impl App {
@@ -88,6 +89,7 @@ impl App {
             last_sample: Instant::now(),
             last_done: 0,
             speed: 0.0,
+            link_has_focus: false,
         })
     }
 
@@ -196,11 +198,16 @@ impl eframe::App for App {
             ui.add_space(10.0);
 
             ui.label("Link");
-            ui.add(
+            let link = ui.add(
                 egui::TextEdit::singleline(&mut self.url)
                     .hint_text("https://example.com/file.zip")
                     .desired_width(f32::INFINITY),
             );
+            // Put the cursor in the link box at start, so Ctrl+V works at once.
+            if !self.link_has_focus {
+                link.request_focus();
+                self.link_has_focus = true;
+            }
             ui.add_space(10.0);
 
             ui.label("Folder");
